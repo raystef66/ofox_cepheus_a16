@@ -1,0 +1,32 @@
+--- a/sbin/foxstart.sh
++++ b/sbin/foxstart.sh
+@@ -260,7 +260,7 @@
+    local tmp3=""
+    if [ -n "$tmp2" ]; then
+       [ -n "$V_PROP" ] && tmp3=$(file_getprop "$V_PROP" "ro.vendor.build.version.sdk") 
+-      [ -z "$tmp3" ] && ttmp3=$(file_getprop "$PROP" "ro.build.version.sdk")
++      [ -z "$tmp3" ] && tmp3=$(file_getprop "$PROP" "ro.build.version.sdk")
+       [ -z "$tmp3" ] && tmp3=$(file_getprop "$PROP" "ro.system.build.version.sdk")
+       [ -n "$tmp3" ] && {
+          ANDROID_SDK="$tmp3"
+@@ -595,6 +595,20 @@
+    extralog "foxstart: completed logcat()"
+ fi
+ 
++# keep both logs for Android, root only. Android deletes files there that do not start with last_.
++if grep -q " /cache " /proc/mounts || mount /cache > /dev/null 2>&1; then
++   mkdir -p /cache/recovery
++   for f in logcat dmesg; do
++      cp /tmp/$f.log /cache/recovery/last_ofox_$f.txt && chmod 0600 /cache/recovery/last_ofox_$f.txt
++   done
++fi
++
++# the storage key was not loaded: put the reason into the recovery log
++if [ "$(getprop ro.crypto.state)" = "encrypted" ] && [ "$(getprop ro.crypto.uses_fs_ioc_add_encryption_key)" != "true" ]; then
++   echo "DEBUG: OrangeFox: the storage key could not be loaded, lines from logcat:" >> $LOG
++   grep -iE "keystore|keymaster|fscrypt|rollback|upgrad|qseecom|rpmb" /tmp/logcat.log | grep -v "avc:" | tail -n 80 >> $LOG
++fi
++
+ #
+ Get_Details
+ extralog "foxstart: completed Get_Details()"

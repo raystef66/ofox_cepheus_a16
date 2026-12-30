@@ -1,0 +1,42 @@
+From 3161690993e7b959bbb7b3fc9c1bcb4a8c07d611 Mon Sep 17 00:00:00 2001
+From: b3zi <344527506+b3zib3zi@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:45:55 +0000
+Subject: [PATCH] Makefile: don't add a boot patch level to the recovery image
+
+The bootloader passes com.android.build.boot.security_patch to
+Keymaster as the boot patch level. A boot image only has this
+property if the device sets BOOT_SECURITY_PATCH, but the recovery
+image always gets it.
+
+On a device without BOOT_SECURITY_PATCH the recovery then looks newer
+than the ROM. Keymaster asks for a key upgrade each time the recovery
+decrypts /data, and every upgrade takes space for rollback-resistant
+keys in the RPMB. When this space is full, decryption fails with
+ROLLBACK_RESISTANCE_UNAVAILABLE (-67).
+
+Don't add the property, same as for the boot image.
+
+Tested on cepheus with an edited recovery image.
+
+Signed-off-by: b3zi <344527506+b3zib3zi@users.noreply.github.com>
+---
+ core/Makefile | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/core/Makefile b/core/Makefile
+index 51c3bf1..1ad170f 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -3620,8 +3620,7 @@ BOARD_AVB_VENDOR_BOOT_ADD_HASH_FOOTER_ARGS += \
+ 
+ BOARD_AVB_RECOVERY_ADD_HASH_FOOTER_ARGS += \
+     --prop com.android.build.recovery.fingerprint:$(BUILD_FINGERPRINT_FROM_FILE) \
+-    --prop com.android.build.boot.os_version:$(PLATFORM_VERSION) \
+-    --prop com.android.build.boot.security_patch:$(PLATFORM_SECURITY_PATCH)
++    --prop com.android.build.boot.os_version:$(PLATFORM_VERSION)
+ 
+ BOARD_AVB_VENDOR_ADD_HASHTREE_FOOTER_ARGS += \
+     --prop com.android.build.vendor.fingerprint:$(BUILD_FINGERPRINT_FROM_FILE) \
+-- 
+2.43.0
+

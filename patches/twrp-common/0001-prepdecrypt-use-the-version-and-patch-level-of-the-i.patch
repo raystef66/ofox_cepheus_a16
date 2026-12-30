@@ -1,0 +1,215 @@
+From 8a5762e4108f90b5cf21fee187a3863136dc647b Mon Sep 17 00:00:00 2001
+From: b3zi <344527506+b3zib3zi@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:46:01 +0000
+Subject: [PATCH] prepdecrypt: use the version and patch level of the installed
+ ROM
+
+The storage keys belong to one Android version and patch level. If the
+recovery reports newer values, Keymaster upgrades the keys on every start.
+Each upgrade takes space for rollback-resistant keys in the RPMB that is
+never freed. When it is full, /data can't be decrypted anymore. If the
+recovery reports older values, the keys can't be loaded.
+
+Before the key services start, read the values from build.prop of the ROM
+and set them as properties. If that is not possible, use the ones in the
+vbmeta partition.
+
+Keymaster gets the version and patch level also from the bootloader, which
+reads them from the header of the recovery image. If they differ from the
+boot image, copy the 4 bytes and start the recovery again. This only
+happens if the header has the name ofox-match-rom, and not twice for the
+same value.
+
+Tested on cepheus with crDroid 12.
+
+Signed-off-by: b3zi <344527506+b3zib3zi@users.noreply.github.com>
+---
+ crypto/system/bin/prepdecrypt.sh | 172 +++++++++++++++++++++++++++++++
+ 1 file changed, 172 insertions(+)
+
+diff --git a/crypto/system/bin/prepdecrypt.sh b/crypto/system/bin/prepdecrypt.sh
+index 93bfa57..24f75f1 100644
+--- a/crypto/system/bin/prepdecrypt.sh
++++ b/crypto/system/bin/prepdecrypt.sh
+@@ -305,6 +305,178 @@ if [ -n "$ab_device" ]; then
+ 	log_print 2 "Current boot slot: $suffix"
+ fi
+ 
++# OrangeFox: use the version and patch level of the installed ROM.
++# The storage keys belong to one Android version and patch level. A recovery that
++# reports other values can't load them, or uses up the protected key storage.
++# The key storage gets the values from two places:
++# - the properties, they are set here from the ROM
++# - the boot image header of this partition (4 bytes at offset 44), read by the
++#   bootloader. If the ROM has other values there, they are copied from the boot
++#   partition and the recovery starts once again.
++mr_by=/dev/block/bootdevice/by-name
++mr_cache=/cache
++mr_tmp=/tmp
++mr_mounts=/proc/mounts
++mr_sys=/sys/block
++mr_setprop=resetprop
++mr_reboot="reboot recovery"
++
++mr_log() { echo "I:match_rom::$1" >> "$LOGFILE"; }
++mr_u32() { dd if="$1" bs=4096 count=1 2>/dev/null | od -A n -t u4 -j "$2" -N 4 | tr -d ' \n'; }
++mr_text() { dd if="$1" bs=4096 count=1 2>/dev/null | dd bs=1 skip="$2" count="$3" 2>/dev/null | tr -d '\0'; }
++mr_name() { echo "Android $(($1 >> 25 & 127)).$(($1 >> 18 & 127)).$(($1 >> 11 & 127)), $((2000 + ($1 >> 4 & 127)))-$(($1 & 15))"; }
++
++# only accept a sane value: mr_sane <name> <value>
++mr_sane()
++{
++	case "$1" in
++		*security_patch) case "$2" in 20[0-9][0-9]-[01][0-9]-[0-3][0-9]) echo "$2" ;; esac ;;
++		*) case "$2" in [1-9][0-9]|[1-9][0-9].*) echo "$2" ;; esac ;;
++	esac
++}
++
++# one value from a build.prop of the ROM
++mr_prop() { mr_sane "$2" "$(grep -m 1 "^$2=" "$1" 2>/dev/null | cut -d= -f2 | tr -d '\r ')"; }
++
++# one value from the vbmeta partition, every ROM build stores them there too
++mr_vbmeta() { mr_sane "$1" "$(cat "$mr_by/vbmeta" 2>/dev/null | tr '\0' '\n' | grep -a -A 1 "com\.android\.build\.$1\$" | tail -n 1)"; }
++
++# block device of a logical partition. On devices with a retrofitted super partition
++# by-name/system and by-name/vendor are parts of super, not the partitions of the ROM.
++mr_dev()
++{
++	for d in "$mr_sys"/dm-*; do
++		[ "$(cat "$d/dm/name" 2>/dev/null)" = "$1" ] && { echo "/dev/block/${d##*/}"; return; }
++	done
++	echo "$mr_by/$1"
++}
++
++# make a partition of the ROM readable, sets $mr_dir. TWRP may have mounted it already.
++mr_open()
++{
++	mr_dir=$mr_tmp/rom_$1
++	mr_own=1
++	mr_err=""
++	dev=$(mr_dev "$1")
++	mkdir -p "$mr_dir"
++	for t in ext4 erofs; do
++		e=$(mount -t $t -o ro "$dev" "$mr_dir" 2>&1) && return 0
++		mr_err="$mr_err [$t] $e"
++	done
++	mr_own=""
++	rmdir "$mr_dir"
++	mr_dir=$(grep -m 1 "^$dev " "$mr_mounts" | cut -d ' ' -f 2)
++	[ -n "$mr_dir" ] && return 0
++	mr_log "can't mount $1:$mr_err"
++	return 1
++}
++mr_close() { [ -n "$mr_own" ] && umount "$mr_dir" && rmdir "$mr_dir"; }
++
++match_rom_props()
++{
++	rel=""; spl=""; vpl=""; from="build.prop"
++	if mr_open system; then
++		rel=$(mr_prop "$mr_dir/system/build.prop" ro.build.version.release)
++		spl=$(mr_prop "$mr_dir/system/build.prop" ro.build.version.security_patch)
++		mr_close
++	fi
++	if mr_open vendor; then
++		vpl=$(mr_prop "$mr_dir/build.prop" ro.vendor.build.security_patch)
++		mr_close
++	fi
++	if [ -z "$rel" ] || [ -z "$spl" ] || [ -z "$vpl" ]; then
++		from="vbmeta"
++		rel=$(mr_vbmeta system.os_version)
++		spl=$(mr_vbmeta system.security_patch)
++		vpl=$(mr_vbmeta vendor.security_patch)
++		# a vbmeta that doesn't belong to this ROM has another month than the boot image
++		v=$(mr_u32 "$mr_by/boot" 44)
++		m=$((v & 15))
++		[ $m -lt 10 ] && m=0$m
++		m=$((2000 + (v >> 4 & 127)))-$m
++		if [ -n "$spl" ] && [ "${spl%-*}" != "$m" ]; then
++			mr_log "vbmeta has another patch level ($spl) than the boot image ($m)"
++			spl=""
++		fi
++	fi
++	if [ -n "$rel" ] && [ -n "$spl" ] && [ -n "$vpl" ]; then
++		$mr_setprop ro.build.version.release "$rel"
++		$mr_setprop ro.build.version.release_or_codename "$rel"
++		$mr_setprop ro.build.version.security_patch "$spl"
++		$mr_setprop ro.vendor.build.security_patch "$vpl"
++		mr_log "ROM: Android $rel, patch level $spl, vendor $vpl (from $from)"
++	else
++		mr_log "ROM values not complete ($rel, $spl, $vpl), nothing changed"
++		return 1
++	fi
++}
++
++match_rom_header()
++{
++	b=$mr_by/boot
++	r=$mr_by/recovery
++	h=$mr_tmp/match_rom.hdr
++	# only touch this recovery, not another one that is installed while this one was started from a PC
++	if [ "$(mr_text $r 0 8)" != 'ANDROID!' ] || [ "$(mr_text $r 48 16)" != 'ofox-match-rom' ]; then
++		mr_log "recovery partition holds another image, header unchanged"
++		return
++	fi
++	hv=$(mr_u32 $b 40)
++	if [ "$(mr_text $b 0 8)" != 'ANDROID!' ] || [ "${hv:-9}" -gt 2 ]; then
++		mr_log "boot image header not known, header unchanged"
++		return
++	fi
++	vb=$(mr_u32 $b 44)
++	vr=$(mr_u32 $r 44)
++	maj=$((vb >> 25 & 127))
++	mon=$((vb & 15))
++	if [ $maj -lt 10 ] || [ $maj -gt 40 ] || [ $mon -lt 1 ] || [ $mon -gt 12 ]; then
++		mr_log "boot image without valid version ($vb), header unchanged"
++		return
++	fi
++	own=""; restart=""
++	if ! grep -q " $mr_cache " "$mr_mounts"; then
++		mount -t ext4 "$mr_by/cache" $mr_cache 2>/dev/null && own=1
++	fi
++	note=$mr_cache/recovery/last_ofox_match.txt
++	if [ "$vb" = "$vr" ]; then
++		mr_log "header fits: $(mr_name $vr)"
++		[ -f $note ] && echo "ok $vr" > $note
++	else
++		mr_log "header of the recovery: $(mr_name $vr), ROM: $(mr_name $vb)"
++		again=""
++		grep -qx "changed to $vb" $note 2>/dev/null && again=1
++		dd if=$r of=$h bs=4096 count=1 2>/dev/null
++		dd if=$b of=$h bs=1 skip=44 seek=44 count=4 conv=notrunc 2>/dev/null
++		if [ "$(wc -c < $h)" = 4096 ] && [ "$(mr_text $h 48 16)" = 'ofox-match-rom' ] && [ "$(mr_u32 $h 44)" = "$vb" ]; then
++			blockdev --setrw $r 2>/dev/null
++			dd if=$h of=$r bs=4096 count=1 conv=notrunc 2>/dev/null
++			sync
++			blockdev --flushbufs $r 2>/dev/null
++		fi
++		if [ "$(mr_u32 $r 44)" != "$vb" ]; then
++			mr_log "header could not be changed"
++		elif [ -n "$again" ]; then
++			mr_log "header was changed before, no second restart"
++		elif mkdir -p $mr_cache/recovery && echo "changed to $vb" > $note && grep -qx "changed to $vb" $note; then
++			mr_log "header changed, starting the recovery again"
++			sync
++			restart=1
++		else
++			mr_log "header changed, used from the next start"
++		fi
++	fi
++	[ -n "$own" ] && umount $mr_cache
++	if [ -n "$restart" ]; then
++		$mr_reboot
++		sleep 60
++	fi
++}
++
++match_rom() { match_rom_props && match_rom_header; }
++
++match_rom
++
+ recpath="/dev/block/bootdevice/by-name/recovery$suffix"
+ check_setpatch_override
+ if [ -e "$recpath" ]; then
+-- 
+2.43.0
+
